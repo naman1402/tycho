@@ -1,0 +1,87 @@
+# Temporary, fork-only: checks the release.yaml client build for issue 1346.
+# Builds with the same action and inputs as release.yaml in dry-run mode (no upload), then
+# inspects the binary's dynamic libraries. The `old` row reproduces the current release config.
+name: Test 1346 release build
+
+on:
+  push:
+    branches: [ test/1346-macos-release-build ]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  build:
+    name: ${{ matrix.variant }} ${{ matrix.package }} (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { variant: fixed, package: tycho-client, target: aarch64-apple-darwin, os: macos-latest }
+          - { variant: fixed, package: tycho-client, target: x86_64-apple-darwin, os: macos-latest }
+          - { variant: fixed, package: tycho-client, target: x86_64-unknown-linux-gnu, os: ubuntu-latest }
+          - { variant: fixed, package: tycho-indexer, target: x86_64-unknown-linux-gnu, os: ubuntu-latest }
+          - { variant: old, package: tycho-client, target: aarch64-apple-darwin, os: macos-latest }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Install PostgreSQL Client on macOS (old config only)
+        if: matrix.variant == 'old' && runner.os == 'macOS'
+        run: |
+          brew install libpq
+          brew link --force libpq
+
+      - name: Build (fixed config, as in release.yaml)
+        if: matrix.variant == 'fixed'
+        uses: taiki-e/upload-rust-binary-action@f0d45ae91ee7b8ee928de7a9d04d893a08bcbec6  # v1.30.2
+        with:
+          bin: ${{ matrix.package }}
+          package: ${{ matrix.package }}
+          archive: ${{ matrix.package }}-${{ matrix.target }}-test
+          target: ${{ matrix.target }}
+          tar: all
+          zip: none
+          dry-run: true
+          ref: refs/tags/test-1346
+
+      - name: Build (old config)
+        if: matrix.variant == 'old'
+        uses: taiki-e/upload-rust-binary-action@f0d45ae91ee7b8ee928de7a9d04d893a08bcbec6  # v1.30.2
+        with:
+          bin: ${{ matrix.package }}
+          archive: ${{ matrix.package }}-${{ matrix.target }}-test
+          target: ${{ matrix.target }}
+          tar: all
+          zip: none
+          dry-run: true
+          ref: refs/tags/test-1346
+
+      - name: Inspect the archived binary
+        env:
+          PACKAGE: ${{ matrix.package }}
+          TARGET: ${{ matrix.target }}
+          VARIANT: ${{ matrix.variant }}
+        run: |
+          set -euo pipefail
+          mkdir out && tar -xzf "$PACKAGE-$TARGET-test.tar.gz" -C out
+          bin="out/$PACKAGE"
+          if [ "$RUNNER_OS" = macOS ]; then libs=$(otool -L "$bin"); else libs=$(readelf -d "$bin" | grep NEEDED); fi
+          echo "$libs"
+          if echo "$libs" | grep -q libpq; then linked=yes; else linked=no; fi
+          echo "libpq linked: $linked"
+          case "$VARIANT/$PACKAGE" in
+            old/*) [ "$linked" = yes ] || { echo "::error::control build lost libpq, the check proves nothing"; exit 1; } ;;
+            fixed/tycho-client) [ "$linked" = no ] || { echo "::error::tycho-client still links libpq"; exit 1; } ;;
+          esac
+          # Run the binary when the runner can execute it natively.
+          case "$(uname -m)/$TARGET" in
+            arm64/aarch64-*|x86_64/x86_64-*) "$bin" --version ;;
+            *) echo "cross-arch build, not executed" ;;
+          esac
